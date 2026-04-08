@@ -4,7 +4,25 @@ test_searcher.py — Tests for the programmatic search_memories API.
 Tests the library-facing search interface (not the CLI print variant).
 """
 
-from mempalace.searcher import search_memories
+from mempalace.searcher import search, search_memories
+
+
+class _StubCollection:
+    def __init__(self, results):
+        self.results = results
+        self.requested_collection = None
+
+    def query(self, **kwargs):
+        return self.results
+
+
+class _StubClient:
+    def __init__(self, collection):
+        self.collection = collection
+
+    def get_collection(self, name):
+        self.collection.requested_collection = name
+        return self.collection
 
 
 class TestSearchMemories:
@@ -43,3 +61,44 @@ class TestSearchMemories:
         assert "source_file" in hit
         assert "similarity" in hit
         assert isinstance(hit["similarity"], float)
+
+    def test_handles_empty_query_payload(self, monkeypatch):
+        collection = _StubCollection({"documents": [], "metadatas": [], "distances": []})
+        monkeypatch.setattr(
+            "mempalace.searcher.chromadb.PersistentClient",
+            lambda path: _StubClient(collection),
+        )
+
+        result = search_memories("anything", "/tmp/palace")
+        assert result["results"] == []
+
+    def test_cli_search_handles_empty_query_payload(self, monkeypatch, capsys):
+        collection = _StubCollection({"documents": [], "metadatas": [], "distances": []})
+        monkeypatch.setattr(
+            "mempalace.searcher.chromadb.PersistentClient",
+            lambda path: _StubClient(collection),
+        )
+
+        search("anything", "/tmp/palace")
+        out = capsys.readouterr().out
+        assert 'No results found for: "anything"' in out
+
+    def test_search_uses_configured_collection_name(self, monkeypatch):
+        collection = _StubCollection(
+            {
+                "documents": [["hello"]],
+                "metadatas": [[{"wing": "w", "room": "r", "source_file": "note.md"}]],
+                "distances": [[0.0]],
+            }
+        )
+        monkeypatch.setattr(
+            "mempalace.searcher.chromadb.PersistentClient",
+            lambda path: _StubClient(collection),
+        )
+        monkeypatch.setattr(
+            "mempalace.searcher.MempalaceConfig",
+            lambda: type("Cfg", (), {"collection_name": "custom_collection"})(),
+        )
+
+        search_memories("hello", "/tmp/palace")
+        assert collection.requested_collection == "custom_collection"

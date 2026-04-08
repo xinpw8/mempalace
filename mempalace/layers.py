@@ -24,6 +24,7 @@ from collections import defaultdict
 import chromadb
 
 from .config import MempalaceConfig
+from .searcher import _query_rows
 
 
 # ---------------------------------------------------------------------------
@@ -92,7 +93,7 @@ class Layer1:
         """Pull top drawers from ChromaDB and format as compact L1 text."""
         try:
             client = chromadb.PersistentClient(path=self.palace_path)
-            col = client.get_collection("mempalace_drawers")
+            col = client.get_collection(MempalaceConfig().collection_name)
         except Exception:
             return "## L1 — No palace found. Run: mempalace mine <dir>"
 
@@ -197,7 +198,7 @@ class Layer2:
         """Retrieve drawers filtered by wing and/or room."""
         try:
             client = chromadb.PersistentClient(path=self.palace_path)
-            col = client.get_collection("mempalace_drawers")
+            col = client.get_collection(MempalaceConfig().collection_name)
         except Exception:
             return "No palace found."
 
@@ -261,7 +262,7 @@ class Layer3:
         """Semantic search, returns compact result text."""
         try:
             client = chromadb.PersistentClient(path=self.palace_path)
-            col = client.get_collection("mempalace_drawers")
+            col = client.get_collection(MempalaceConfig().collection_name)
         except Exception:
             return "No palace found."
 
@@ -286,9 +287,7 @@ class Layer3:
         except Exception as e:
             return f"Search error: {e}"
 
-        docs = results["documents"][0]
-        metas = results["metadatas"][0]
-        dists = results["distances"][0]
+        docs, metas, dists = _query_rows(results)
 
         if not docs:
             return "No results found."
@@ -317,7 +316,7 @@ class Layer3:
         """Return raw dicts instead of formatted text."""
         try:
             client = chromadb.PersistentClient(path=self.palace_path)
-            col = client.get_collection("mempalace_drawers")
+            col = client.get_collection(MempalaceConfig().collection_name)
         except Exception:
             return []
 
@@ -343,11 +342,8 @@ class Layer3:
             return []
 
         hits = []
-        for doc, meta, dist in zip(
-            results["documents"][0],
-            results["metadatas"][0],
-            results["distances"][0],
-        ):
+        docs, metas, dists = _query_rows(results)
+        for doc, meta, dist in zip(docs, metas, dists):
             hits.append(
                 {
                     "text": doc,
@@ -438,7 +434,7 @@ class MemoryStack:
         # Count drawers
         try:
             client = chromadb.PersistentClient(path=self.palace_path)
-            col = client.get_collection("mempalace_drawers")
+            col = client.get_collection(MempalaceConfig().collection_name)
             count = col.count()
             result["total_drawers"] = count
         except Exception:

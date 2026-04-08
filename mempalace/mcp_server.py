@@ -29,6 +29,7 @@ from .searcher import search_memories
 from .palace_graph import traverse, find_tunnels, graph_stats
 import chromadb
 
+from .chromadb_utils import get_all
 from .knowledge_graph import KnowledgeGraph
 
 _kg = KnowledgeGraph()
@@ -68,8 +69,10 @@ def tool_status():
     wings = {}
     rooms = {}
     try:
-        all_meta = col.get(include=["metadatas"], limit=10000)["metadatas"]
+        all_meta = get_all(col, include=["metadatas"])["metadatas"]
         for m in all_meta:
+            if not m:
+                continue
             w = m.get("wing", "unknown")
             r = m.get("room", "unknown")
             wings[w] = wings.get(w, 0) + 1
@@ -125,8 +128,10 @@ def tool_list_wings():
         return _no_palace()
     wings = {}
     try:
-        all_meta = col.get(include=["metadatas"], limit=10000)["metadatas"]
+        all_meta = get_all(col, include=["metadatas"])["metadatas"]
         for m in all_meta:
+            if not m:
+                continue
             w = m.get("wing", "unknown")
             wings[w] = wings.get(w, 0) + 1
     except Exception:
@@ -140,11 +145,11 @@ def tool_list_rooms(wing: str = None):
         return _no_palace()
     rooms = {}
     try:
-        kwargs = {"include": ["metadatas"], "limit": 10000}
-        if wing:
-            kwargs["where"] = {"wing": wing}
-        all_meta = col.get(**kwargs)["metadatas"]
+        where = {"wing": wing} if wing else None
+        all_meta = get_all(col, include=["metadatas"], where=where)["metadatas"]
         for m in all_meta:
+            if not m:
+                continue
             r = m.get("room", "unknown")
             rooms[r] = rooms.get(r, 0) + 1
     except Exception:
@@ -158,8 +163,10 @@ def tool_get_taxonomy():
         return _no_palace()
     taxonomy = {}
     try:
-        all_meta = col.get(include=["metadatas"], limit=10000)["metadatas"]
+        all_meta = get_all(col, include=["metadatas"])["metadatas"]
         for m in all_meta:
+            if not m:
+                continue
             w = m.get("wing", "unknown")
             r = m.get("room", "unknown")
             if w not in taxonomy:
@@ -403,10 +410,10 @@ def tool_diary_read(agent_name: str, last_n: int = 10):
         return _no_palace()
 
     try:
-        results = col.get(
+        results = get_all(
+            col,
             where={"$and": [{"wing": wing}, {"room": "diary"}]},
             include=["documents", "metadatas"],
-            limit=10000,
         )
 
         if not results["ids"]:

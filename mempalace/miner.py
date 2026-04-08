@@ -17,6 +17,9 @@ from collections import defaultdict
 
 import chromadb
 
+from .chromadb_utils import get_all
+from .config import MempalaceConfig
+
 READABLE_EXTENSIONS = {
     ".txt",
     ".md",
@@ -78,6 +81,7 @@ SKIP_FILENAMES = {
 CHUNK_SIZE = 800  # chars per drawer
 CHUNK_OVERLAP = 100  # overlap between chunks
 MIN_CHUNK_SIZE = 50  # skip tiny chunks
+DRAWER_BATCH_SIZE = 50
 
 
 # =============================================================================
@@ -275,21 +279,27 @@ def is_force_included(path: Path, project_path: Path, include_paths: set) -> boo
 # =============================================================================
 
 
-def load_config(project_dir: str) -> dict:
-    """Load mempalace.yaml from project directory (falls back to mempal.yaml)."""
+def load_config(project_dir: str, config_path: str = None) -> dict:
+    """Load project config from an explicit path or the project directory."""
     import yaml
 
-    config_path = Path(project_dir).expanduser().resolve() / "mempalace.yaml"
-    if not config_path.exists():
+    if config_path:
+        path = Path(config_path).expanduser().resolve()
+    else:
+        path = Path(project_dir).expanduser().resolve() / "mempalace.yaml"
+    if not path.exists():
         # Fallback to legacy name
-        legacy_path = Path(project_dir).expanduser().resolve() / "mempal.yaml"
-        if legacy_path.exists():
-            config_path = legacy_path
+        legacy_path = None
+        if not config_path:
+            legacy_path = Path(project_dir).expanduser().resolve() / "mempal.yaml"
+        if legacy_path and legacy_path.exists():
+            path = legacy_path
         else:
-            print(f"ERROR: No mempalace.yaml found in {project_dir}")
+            label = config_path or f"{project_dir}/mempalace.yaml"
+            print(f"ERROR: No MemPalace config found at {label}")
             print(f"Run: mempalace init {project_dir}")
             sys.exit(1)
-    with open(config_path) as f:
+    with open(path) as f:
         return yaml.safe_load(f)
 
 
@@ -395,47 +405,131 @@ def chunk_text(content: str, source_file: str) -> list:
 
 def get_collection(palace_path: str):
     os.makedirs(palace_path, exist_ok=True)
+    collection_name = MempalaceConfig().collection_name
     client = chromadb.PersistentClient(path=palace_path)
     try:
-        return client.get_collection("mempalace_drawers")
+        return client.get_collection(collection_name)
     except Exception:
-        return client.create_collection("mempalace_drawers")
+        return client.create_collection(collection_name)
 
 
-def file_already_mined(collection, source_file: str) -> bool:
-    """Fast check: has this file been filed before?"""
+def build_drawer_id(wing: str, room: str, source_file: str, chunk_index: int) -> str:
+    digest = hashlib.md5(
+        (source_file + str(chunk_index)).encode(),
+        usedforsecurity=False,
+    ).hexdigest()[:16]
+    return f"drawer_{wing}_{room}_{digest}"
+
+
+def upsert_drawers_batch(collection, ids: list, documents: list, metadatas: list):
+    """Upsert drawers in small batches to keep memory and Chroma calls bounded."""
+    for start in range(0, len(ids), DRAWER_BATCH_SIZE):
+        end = start + DRAWER_BATCH_SIZE
+        collection.upsert(
+            ids=ids[start:end],
+            documents=documents[start:end],
+            metadatas=metadatas[start:end],
+        )
+
+
+def delete_drawers_batch(collection, ids: list):
+    """Delete drawers in small batches."""
+    for start in range(0, len(ids), DRAWER_BATCH_SIZE):
+        collection.delete(ids=ids[start : start + DRAWER_BATCH_SIZE])
+
+
+def source_in_project(source_file: str, project_path: Path) -> bool:
+    """Return True when a recorded source_file is inside the current project tree."""
+    if not source_file:
+        return False
     try:
-        results = collection.get(where={"source_file": source_file}, limit=1)
-        return len(results.get("ids", [])) > 0
-    except Exception:
+        Path(source_file).expanduser().resolve().relative_to(project_path)
+        return True
+    except (TypeError, ValueError):
         return False
 
 
-def add_drawer(
-    collection, wing: str, room: str, content: str, source_file: str, chunk_index: int, agent: str
-):
-    """Add one drawer to the palace."""
-    drawer_id = f"drawer_{wing}_{room}_{hashlib.md5((source_file + str(chunk_index)).encode(), usedforsecurity=False).hexdigest()[:16]}"
+def is_refreshable_project_meta(meta: dict, project_path: Path) -> bool:
+    """Only refresh source-backed project drawers; preserve manual MCP entries."""
+    if not meta:
+        return False
+    if meta.get("type") == "diary_entry":
+        return False
+    if meta.get("added_by") == "mcp":
+        return False
+    if meta.get("ingest_mode") not in (None, "projects"):
+        return False
+    return source_in_project(meta.get("source_file"), project_path)
+
+
+def load_existing_source_drawers(collection, wing: str, source_file: str, project_path: Path):
+    """Return existing source-backed project drawers for a single file."""
     try:
-        collection.add(
-            documents=[content],
-            ids=[drawer_id],
-            metadatas=[
-                {
-                    "wing": wing,
-                    "room": room,
-                    "source_file": source_file,
-                    "chunk_index": chunk_index,
-                    "added_by": agent,
-                    "filed_at": datetime.now().isoformat(),
-                }
-            ],
+        results = collection.get(
+            where={"$and": [{"wing": wing}, {"source_file": source_file}]},
+            include=["metadatas"],
         )
-        return True
-    except Exception as e:
-        if "already exists" in str(e).lower() or "duplicate" in str(e).lower():
-            return False
-        raise
+    except Exception:
+        return [], []
+
+    ids = []
+    metas = []
+    for drawer_id, meta in zip(results.get("ids", []), results.get("metadatas", [])):
+        if is_refreshable_project_meta(meta, project_path):
+            ids.append(drawer_id)
+            metas.append(meta)
+    return ids, metas
+
+
+def build_source_metadata(
+    filepath: Path,
+    project_path: Path,
+    content: str,
+    wing: str,
+    room: str,
+    agent: str,
+    filed_at: str,
+) -> dict:
+    """Metadata attached to every source-backed project drawer."""
+    stat = filepath.stat()
+    return {
+        "wing": wing,
+        "room": room,
+        "source_file": str(filepath),
+        "source_relpath": filepath.relative_to(project_path).as_posix(),
+        "source_hash": hashlib.sha1(content.encode("utf-8")).hexdigest(),
+        "source_size": len(content),
+        "source_mtime_ns": int(stat.st_mtime_ns),
+        "project_root": str(project_path),
+        "ingest_mode": "projects",
+        "added_by": agent,
+        "filed_at": filed_at,
+    }
+
+
+def is_unchanged_source(existing_ids: list, existing_metas: list, room: str, source_hash: str, chunks: list):
+    """Determine whether a file can be safely skipped on a rerun."""
+    if not existing_ids or len(existing_ids) != len(chunks):
+        return False
+    if {meta.get("room", "general") for meta in existing_metas} != {room}:
+        return False
+    return {meta.get("source_hash") for meta in existing_metas} == {source_hash}
+
+
+def clear_stale_project_drawers(collection, wing: str, project_path: Path, current_sources: set) -> int:
+    """Delete project drawers for files that no longer exist or are no longer scanned."""
+    stale_ids = []
+    results = get_all(collection, include=["metadatas"], where={"wing": wing})
+    for drawer_id, meta in zip(results.get("ids", []), results.get("metadatas", [])):
+        if not is_refreshable_project_meta(meta, project_path):
+            continue
+        source_file = meta.get("source_file")
+        if source_file and source_file not in current_sources:
+            stale_ids.append(drawer_id)
+
+    if stale_ids:
+        delete_drawers_batch(collection, stale_ids)
+    return len(stale_ids)
 
 
 # =============================================================================
@@ -451,45 +545,70 @@ def process_file(
     rooms: list,
     agent: str,
     dry_run: bool,
-) -> int:
-    """Read, chunk, route, and file one file. Returns drawer count."""
+) -> dict:
+    """Read, chunk, route, and sync one file into the palace."""
 
-    # Skip if already filed
     source_file = str(filepath)
-    if not dry_run and file_already_mined(collection, source_file):
-        return 0
 
     try:
         content = filepath.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return 0
+        return {"status": "error", "drawers": 0, "room": None, "cleared": 0}
 
     content = content.strip()
-    if len(content) < MIN_CHUNK_SIZE:
-        return 0
-
     room = detect_room(filepath, content, rooms, project_path)
     chunks = chunk_text(content, source_file)
 
     if dry_run:
         print(f"    [DRY RUN] {filepath.name} → room:{room} ({len(chunks)} drawers)")
-        return len(chunks)
+        return {"status": "preview", "drawers": len(chunks), "room": room, "cleared": 0}
 
-    drawers_added = 0
+    existing_ids, existing_metas = load_existing_source_drawers(collection, wing, source_file, project_path)
+    source_meta = build_source_metadata(
+        filepath=filepath,
+        project_path=project_path,
+        content=content,
+        wing=wing,
+        room=room,
+        agent=agent,
+        filed_at=datetime.now().isoformat(),
+    )
+
+    if len(content) < MIN_CHUNK_SIZE or not chunks:
+        if existing_ids:
+            delete_drawers_batch(collection, existing_ids)
+            return {"status": "cleared", "drawers": 0, "room": room, "cleared": len(existing_ids)}
+        return {"status": "skipped", "drawers": 0, "room": room, "cleared": 0}
+
+    if is_unchanged_source(
+        existing_ids=existing_ids,
+        existing_metas=existing_metas,
+        room=room,
+        source_hash=source_meta["source_hash"],
+        chunks=chunks,
+    ):
+        return {"status": "unchanged", "drawers": len(chunks), "room": room, "cleared": 0}
+
+    ids = []
+    documents = []
+    metadatas = []
     for chunk in chunks:
-        added = add_drawer(
-            collection=collection,
-            wing=wing,
-            room=room,
-            content=chunk["content"],
-            source_file=source_file,
-            chunk_index=chunk["chunk_index"],
-            agent=agent,
-        )
-        if added:
-            drawers_added += 1
+        ids.append(build_drawer_id(wing, room, source_file, chunk["chunk_index"]))
+        documents.append(chunk["content"])
+        meta = dict(source_meta)
+        meta["chunk_index"] = chunk["chunk_index"]
+        metadatas.append(meta)
 
-    return drawers_added
+    try:
+        upsert_drawers_batch(collection, ids, documents, metadatas)
+        stale_ids = [drawer_id for drawer_id in existing_ids if drawer_id not in set(ids)]
+        if stale_ids:
+            delete_drawers_batch(collection, stale_ids)
+    except Exception:
+        return {"status": "error", "drawers": 0, "room": room, "cleared": 0}
+
+    status = "updated" if existing_ids else "new"
+    return {"status": status, "drawers": len(ids), "room": room, "cleared": len(stale_ids)}
 
 
 # =============================================================================
@@ -566,11 +685,12 @@ def mine(
     dry_run: bool = False,
     respect_gitignore: bool = True,
     include_ignored: list = None,
+    config_path: str = None,
 ):
     """Mine a project directory into the palace."""
 
     project_path = Path(project_dir).expanduser().resolve()
-    config = load_config(project_dir)
+    config = load_config(project_dir, config_path=config_path)
 
     wing = wing_override or config["wing"]
     rooms = config.get("rooms", [{"name": "general", "description": "All project files"}])
@@ -604,11 +724,12 @@ def mine(
         collection = None
 
     total_drawers = 0
-    files_skipped = 0
+    summary = defaultdict(int)
     room_counts = defaultdict(int)
+    current_sources = set()
 
     for i, filepath in enumerate(files, 1):
-        drawers = process_file(
+        result = process_file(
             filepath=filepath,
             project_path=project_path,
             collection=collection,
@@ -617,19 +738,48 @@ def mine(
             agent=agent,
             dry_run=dry_run,
         )
-        if drawers == 0 and not dry_run:
-            files_skipped += 1
-        else:
-            total_drawers += drawers
-            room = detect_room(filepath, "", rooms, project_path)
-            room_counts[room] += 1
-            if not dry_run:
-                print(f"  ✓ [{i:4}/{len(files)}] {filepath.name[:50]:50} +{drawers}")
+        current_sources.add(str(filepath))
+        summary[result["status"]] += 1
+        total_drawers += result["drawers"]
+        if result["drawers"] > 0 and result["room"]:
+            room_counts[result["room"]] += 1
+        if not dry_run:
+            label = {
+                "new": "NEW ",
+                "updated": "UPD ",
+                "unchanged": "SAME",
+                "cleared": "CLR ",
+                "skipped": "SKIP",
+                "error": "ERR ",
+            }.get(result["status"], "INFO")
+            detail = f"+{result['drawers']}"
+            if result["cleared"]:
+                detail += f" / -{result['cleared']}"
+            print(f"  [{label}] [{i:4}/{len(files)}] {filepath.name[:50]:50} {detail}")
+
+    stale_cleared = 0
+    if not dry_run and limit == 0:
+        stale_cleared = clear_stale_project_drawers(
+            collection=collection,
+            wing=wing,
+            project_path=project_path,
+            current_sources=current_sources,
+        )
+        if stale_cleared:
+            print(f"  [CLR ] Removed {stale_cleared} stale drawers from files no longer in scope")
 
     print(f"\n{'=' * 55}")
     print("  Done.")
-    print(f"  Files processed: {len(files) - files_skipped}")
-    print(f"  Files skipped (already filed): {files_skipped}")
+    if dry_run:
+        print(f"  Files previewed: {len(files)}")
+    else:
+        print(f"  Files new: {summary['new']}")
+        print(f"  Files updated: {summary['updated']}")
+        print(f"  Files unchanged: {summary['unchanged']}")
+        print(f"  Files cleared: {summary['cleared']}")
+        print(f"  Files skipped: {summary['skipped']}")
+        print(f"  Files errors: {summary['error']}")
+        print(f"  Stale drawers removed: {stale_cleared}")
     print(f"  Drawers filed: {total_drawers}")
     print("\n  By room:")
     for room, count in sorted(room_counts.items(), key=lambda x: x[1], reverse=True):
@@ -647,14 +797,14 @@ def status(palace_path: str):
     """Show what's been filed in the palace."""
     try:
         client = chromadb.PersistentClient(path=palace_path)
-        col = client.get_collection("mempalace_drawers")
+        col = client.get_collection(MempalaceConfig().collection_name)
     except Exception:
         print(f"\n  No palace found at {palace_path}")
         print("  Run: mempalace init <dir> then mempalace mine <dir>")
         return
 
     # Count by wing and room
-    r = col.get(limit=10000, include=["metadatas"])
+    r = get_all(col, include=["metadatas"])
     metas = r["metadatas"]
 
     wing_rooms = defaultdict(lambda: defaultdict(int))

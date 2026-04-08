@@ -9,6 +9,12 @@ import yaml
 from mempalace.miner import mine, scan_project
 
 
+def get_source_records(palace_path: Path, source_file: Path):
+    client = chromadb.PersistentClient(path=str(palace_path))
+    col = client.get_collection("mempalace_drawers")
+    return col.get(where={"source_file": str(source_file)}, include=["documents", "metadatas"])
+
+
 def write_file(path: Path, content: str):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(content, encoding="utf-8")
@@ -42,6 +48,102 @@ def test_project_mining():
 
         palace_path = project_root / "palace"
         mine(str(project_root), str(palace_path))
+
+        client = chromadb.PersistentClient(path=str(palace_path))
+        col = client.get_collection("mempalace_drawers")
+        assert col.count() > 0
+    finally:
+        shutil.rmtree(tmpdir)
+
+
+def test_project_mining_refreshes_changed_files():
+    tmpdir = tempfile.mkdtemp()
+    try:
+        project_root = Path(tmpdir).resolve()
+        os.makedirs(project_root / "backend")
+
+        source_file = project_root / "backend" / "app.py"
+        write_file(source_file, "print('old version')\n" * 80)
+        with open(project_root / "mempalace.yaml", "w") as f:
+            yaml.dump({"wing": "test_project", "rooms": [{"name": "backend"}]}, f)
+
+        palace_path = project_root / "palace"
+        mine(str(project_root), str(palace_path))
+        before = get_source_records(palace_path, source_file)
+
+        write_file(source_file, "print('updated version')\n" * 80)
+        mine(str(project_root), str(palace_path))
+        after = get_source_records(palace_path, source_file)
+
+        assert len(after["ids"]) == len(before["ids"])
+        assert any("updated version" in doc for doc in after["documents"])
+        assert all("old version" not in doc for doc in after["documents"])
+    finally:
+        shutil.rmtree(tmpdir)
+
+
+def test_project_mining_clears_removed_files():
+    tmpdir = tempfile.mkdtemp()
+    try:
+        project_root = Path(tmpdir).resolve()
+        source_a = project_root / "a.py"
+        source_b = project_root / "b.py"
+        write_file(source_a, "print('keep')\n" * 80)
+        write_file(source_b, "print('remove')\n" * 80)
+        with open(project_root / "mempalace.yaml", "w") as f:
+            yaml.dump({"wing": "test_project", "rooms": [{"name": "general"}]}, f)
+
+        palace_path = project_root / "palace"
+        mine(str(project_root), str(palace_path))
+        assert get_source_records(palace_path, source_b)["ids"]
+
+        source_b.unlink()
+        mine(str(project_root), str(palace_path))
+
+        assert get_source_records(palace_path, source_b)["ids"] == []
+    finally:
+        shutil.rmtree(tmpdir)
+
+
+def test_project_mining_refreshes_room_after_config_change():
+    tmpdir = tempfile.mkdtemp()
+    try:
+        project_root = Path(tmpdir).resolve()
+        source_file = project_root / "backend" / "app.py"
+        write_file(source_file, "print('hello')\n" * 80)
+
+        config_path = project_root / "mempalace.yaml"
+        with open(config_path, "w") as f:
+            yaml.dump({"wing": "test_project", "rooms": [{"name": "backend"}, {"name": "general"}]}, f)
+
+        palace_path = project_root / "palace"
+        mine(str(project_root), str(palace_path))
+        initial = get_source_records(palace_path, source_file)
+        assert {meta["room"] for meta in initial["metadatas"]} == {"backend"}
+
+        with open(config_path, "w") as f:
+            yaml.dump({"wing": "test_project", "rooms": [{"name": "general"}]}, f)
+        mine(str(project_root), str(palace_path))
+        refreshed = get_source_records(palace_path, source_file)
+
+        assert {meta["room"] for meta in refreshed["metadatas"]} == {"general"}
+    finally:
+        shutil.rmtree(tmpdir)
+
+
+def test_project_mining_accepts_external_config_path():
+    tmpdir = tempfile.mkdtemp()
+    try:
+        project_root = Path(tmpdir).resolve()
+        write_file(project_root / "notes.md", "# hello\n" * 40)
+
+        external_config = project_root / "config" / "project.yaml"
+        external_config.parent.mkdir(parents=True, exist_ok=True)
+        with open(external_config, "w") as f:
+            yaml.dump({"wing": "external_project", "rooms": [{"name": "general"}]}, f)
+
+        palace_path = project_root / "palace"
+        mine(str(project_root), str(palace_path), config_path=str(external_config))
 
         client = chromadb.PersistentClient(path=str(palace_path))
         col = client.get_collection("mempalace_drawers")

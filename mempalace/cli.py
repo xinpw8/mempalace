@@ -93,6 +93,7 @@ def cmd_mine(args):
             dry_run=args.dry_run,
             respect_gitignore=not args.no_gitignore,
             include_ignored=include_ignored,
+            config_path=args.project_config,
         )
 
 
@@ -166,6 +167,8 @@ def cmd_repair(args):
         print(f"\n  No palace found at {palace_path}")
         return
 
+    collection_name = MempalaceConfig().collection_name
+
     print(f"\n{'=' * 55}")
     print("  MemPalace Repair")
     print(f"{'=' * 55}\n")
@@ -174,7 +177,7 @@ def cmd_repair(args):
     # Try to read existing drawers
     try:
         client = chromadb.PersistentClient(path=palace_path)
-        col = client.get_collection("mempalace_drawers")
+        col = client.get_collection(collection_name)
         total = col.count()
         print(f"  Drawers found: {total}")
     except Exception as e:
@@ -209,8 +212,8 @@ def cmd_repair(args):
     shutil.copytree(palace_path, backup_path)
 
     print("  Rebuilding collection...")
-    client.delete_collection("mempalace_drawers")
-    new_col = client.create_collection("mempalace_drawers")
+    client.delete_collection(collection_name)
+    new_col = client.create_collection(collection_name)
 
     filed = 0
     for i in range(0, len(all_ids), batch_size):
@@ -229,9 +232,11 @@ def cmd_repair(args):
 def cmd_compress(args):
     """Compress drawers in a wing using AAAK Dialect."""
     import chromadb
+    from .chromadb_utils import iter_get
     from .dialect import Dialect
 
     palace_path = os.path.expanduser(args.palace) if args.palace else MempalaceConfig().palace_path
+    collection_name = MempalaceConfig().collection_name
 
     # Load dialect (with optional entity config)
     config_path = args.config
@@ -250,93 +255,80 @@ def cmd_compress(args):
     # Connect to palace
     try:
         client = chromadb.PersistentClient(path=palace_path)
-        col = client.get_collection("mempalace_drawers")
+        col = client.get_collection(collection_name)
     except Exception:
         print(f"\n  No palace found at {palace_path}")
         print("  Run: mempalace init <dir> then mempalace mine <dir>")
         sys.exit(1)
 
-    # Query drawers in batches to avoid SQLite variable limit (~999)
+    # Query drawers in batches so large palaces don't need to fit in memory.
     where = {"wing": args.wing} if args.wing else None
-    _BATCH = 500
-    docs, metas, ids = [], [], []
-    offset = 0
-    while True:
-        try:
-            kwargs = {"include": ["documents", "metadatas"], "limit": _BATCH, "offset": offset}
-            if where:
-                kwargs["where"] = where
-            batch = col.get(**kwargs)
-        except Exception as e:
-            if not docs:
-                print(f"\n  Error reading drawers: {e}")
-                sys.exit(1)
-            break
-        batch_docs = batch.get("documents", [])
-        if not batch_docs:
-            break
-        docs.extend(batch_docs)
-        metas.extend(batch.get("metadatas", []))
-        ids.extend(batch.get("ids", []))
-        offset += len(batch_docs)
-        if len(batch_docs) < _BATCH:
-            break
+    total_drawers = 0
+    try:
+        for batch in iter_get(col, include=["documents"], where=where):
+            total_drawers += len(batch.get("documents", []))
+    except Exception as e:
+        print(f"\n  Error reading drawers: {e}")
+        sys.exit(1)
 
-    if not docs:
+    if total_drawers == 0:
         wing_label = f" in wing '{args.wing}'" if args.wing else ""
         print(f"\n  No drawers found{wing_label}.")
         return
 
-    print(
-        f"\n  Compressing {len(docs)} drawers"
-        + (f" in wing '{args.wing}'" if args.wing else "")
-        + "..."
-    )
+    print(f"\n  Compressing {total_drawers} drawers" + (f" in wing '{args.wing}'" if args.wing else "") + "...")
     print()
 
     total_original = 0
     total_compressed = 0
-    compressed_entries = []
+    processed = 0
 
-    for doc, meta, doc_id in zip(docs, metas, ids):
-        compressed = dialect.compress(doc, metadata=meta)
-        stats = dialect.compression_stats(doc, compressed)
+    try:
+        comp_col = None if args.dry_run else client.get_or_create_collection("mempalace_compressed")
+        for batch in iter_get(col, include=["documents", "metadatas"], where=where):
+            batch_ids = batch.get("ids", [])
+            batch_docs = batch.get("documents", [])
+            batch_metas = batch.get("metadatas", [])
 
-        total_original += stats["original_chars"]
-        total_compressed += stats["compressed_chars"]
+            upsert_ids = []
+            upsert_docs = []
+            upsert_metas = []
 
-        compressed_entries.append((doc_id, compressed, meta, stats))
+            for doc_id, doc, meta in zip(batch_ids, batch_docs, batch_metas):
+                compressed = dialect.compress(doc, metadata=meta)
+                stats = dialect.compression_stats(doc, compressed)
 
-        if args.dry_run:
-            wing_name = meta.get("wing", "?")
-            room_name = meta.get("room", "?")
-            source = Path(meta.get("source_file", "?")).name
-            print(f"  [{wing_name}/{room_name}] {source}")
-            print(
-                f"    {stats['original_tokens']}t -> {stats['compressed_tokens']}t ({stats['ratio']:.1f}x)"
-            )
-            print(f"    {compressed}")
-            print()
+                total_original += stats["original_chars"]
+                total_compressed += stats["compressed_chars"]
+                processed += 1
 
-    # Store compressed versions (unless dry-run)
-    if not args.dry_run:
-        try:
-            comp_col = client.get_or_create_collection("mempalace_compressed")
-            for doc_id, compressed, meta, stats in compressed_entries:
+                if args.dry_run:
+                    wing_name = meta.get("wing", "?")
+                    room_name = meta.get("room", "?")
+                    source = Path(meta.get("source_file", "?")).name
+                    print(f"  [{wing_name}/{room_name}] {source}")
+                    print(
+                        f"    {stats['original_tokens']}t -> {stats['compressed_tokens']}t ({stats['ratio']:.1f}x)"
+                    )
+                    print(f"    {compressed}")
+                    print()
+                    continue
+
                 comp_meta = dict(meta)
                 comp_meta["compression_ratio"] = round(stats["ratio"], 1)
                 comp_meta["original_tokens"] = stats["original_tokens"]
-                comp_col.upsert(
-                    ids=[doc_id],
-                    documents=[compressed],
-                    metadatas=[comp_meta],
-                )
-            print(
-                f"  Stored {len(compressed_entries)} compressed drawers in 'mempalace_compressed' collection."
-            )
-        except Exception as e:
-            print(f"  Error storing compressed drawers: {e}")
-            sys.exit(1)
+                upsert_ids.append(doc_id)
+                upsert_docs.append(compressed)
+                upsert_metas.append(comp_meta)
+
+            if upsert_ids:
+                comp_col.upsert(ids=upsert_ids, documents=upsert_docs, metadatas=upsert_metas)
+
+        if not args.dry_run:
+            print(f"  Stored {processed} compressed drawers in 'mempalace_compressed' collection.")
+    except Exception as e:
+        print(f"  Error processing drawers: {e}")
+        sys.exit(1)
 
     # Summary
     ratio = total_original / max(total_compressed, 1)
@@ -388,6 +380,11 @@ def main():
         action="append",
         default=[],
         help="Always scan these project-relative paths even if ignored; repeat or pass comma-separated paths",
+    )
+    p_mine.add_argument(
+        "--project-config",
+        default=None,
+        help="Path to a mempalace.yaml/mempal.yaml file outside the project directory",
     )
     p_mine.add_argument(
         "--agent",

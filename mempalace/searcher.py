@@ -11,11 +11,25 @@ from pathlib import Path
 
 import chromadb
 
+from .config import MempalaceConfig
+
 logger = logging.getLogger("mempalace_mcp")
 
 
 class SearchError(Exception):
     """Raised when search cannot proceed (e.g. no palace found)."""
+
+
+def _query_rows(results: dict):
+    """Safely normalize Chroma query payloads into three aligned lists."""
+    docs_outer = results.get("documents") or []
+    metas_outer = results.get("metadatas") or []
+    dists_outer = results.get("distances") or []
+
+    docs = docs_outer[0] if docs_outer else []
+    metas = metas_outer[0] if metas_outer else []
+    dists = dists_outer[0] if dists_outer else []
+    return docs, metas, dists
 
 
 def search(query: str, palace_path: str, wing: str = None, room: str = None, n_results: int = 5):
@@ -25,7 +39,7 @@ def search(query: str, palace_path: str, wing: str = None, room: str = None, n_r
     """
     try:
         client = chromadb.PersistentClient(path=palace_path)
-        col = client.get_collection("mempalace_drawers")
+        col = client.get_collection(MempalaceConfig().collection_name)
     except Exception:
         print(f"\n  No palace found at {palace_path}")
         print("  Run: mempalace init <dir> then mempalace mine <dir>")
@@ -55,9 +69,7 @@ def search(query: str, palace_path: str, wing: str = None, room: str = None, n_r
         print(f"\n  Search error: {e}")
         raise SearchError(f"Search error: {e}") from e
 
-    docs = results["documents"][0]
-    metas = results["metadatas"][0]
-    dists = results["distances"][0]
+    docs, metas, dists = _query_rows(results)
 
     if not docs:
         print(f'\n  No results found for: "{query}"')
@@ -99,7 +111,7 @@ def search_memories(
     """
     try:
         client = chromadb.PersistentClient(path=palace_path)
-        col = client.get_collection("mempalace_drawers")
+        col = client.get_collection(MempalaceConfig().collection_name)
     except Exception as e:
         logger.error("No palace found at %s: %s", palace_path, e)
         return {
@@ -129,9 +141,7 @@ def search_memories(
     except Exception as e:
         return {"error": f"Search error: {e}"}
 
-    docs = results["documents"][0]
-    metas = results["metadatas"][0]
-    dists = results["distances"][0]
+    docs, metas, dists = _query_rows(results)
 
     hits = []
     for doc, meta, dist in zip(docs, metas, dists):
